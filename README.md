@@ -59,7 +59,7 @@ Every primitive and string type also has an array form (`xs=i:[1,2,3]`). `o` hol
 
 ```swift
 // In Package.swift
-.package(url: "https://github.com/FastObjectNotation/FON.swift", from: "0.5.0"),
+.package(url: "https://github.com/FastObjectNotation/FON.swift", from: "0.6.0"),
 ```
 
 SwiftPM does not build the native library `fon_native`. Build it once from a clone:
