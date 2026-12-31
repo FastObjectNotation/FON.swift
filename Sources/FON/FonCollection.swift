@@ -36,8 +36,7 @@ public final class FonCollection {
     internal var handle: UnsafeMutableRawPointer?
     internal let origin: Origin
     /// Record and tree stamps captured for dump-backed views (see `FonDump.Stamp`).
-    internal var recordGen: UInt64 = 0
-    internal var treeGen: UInt64 = 0
+    internal var stamp: FonDump.Stamp
     /// Owner version seen when this view was last validated.
     internal var cachedVersion: UInt64 = 0
     /// Owned root collections: incremented by every mutation anywhere in their tree.
@@ -53,26 +52,26 @@ public final class FonCollection {
         }
         self.handle = raw
         self.origin = .owned
+        self.stamp = FonDump.Stamp()
     }
 
     /// Wraps a native handle that the caller owns (clone, deserialization).
     internal init(ownedHandle raw: UnsafeMutableRawPointer) {
         self.handle = raw
         self.origin = .owned
+        self.stamp = FonDump.Stamp()
     }
 
     /// Wraps a borrowed native handle together with the validation state captured for it.
     internal init(
         viewHandle raw: UnsafeMutableRawPointer,
         origin: Origin,
-        recordGen: UInt64,
-        treeGen: UInt64,
+        stamp: FonDump.Stamp = FonDump.Stamp(),
         cachedVersion: UInt64
     ) {
         self.handle = raw
         self.origin = origin
-        self.recordGen = recordGen
-        self.treeGen = treeGen
+        self.stamp = stamp
         self.cachedVersion = cachedVersion
     }
 
@@ -219,11 +218,12 @@ public final class FonCollection {
             return try liveHandle()
         case .record(let dump, let id):
             if dump.version != cachedVersion {
-                try checkRecordGen(dump, id)
+                let current: FonDump.Stamp = try checkRecordStamp(dump, id)
                 guard let raw = fon_dump_get(dump.handle, id) else {
                     throw FonError.staleView("record \(id) was removed after this view was obtained")
                 }
                 handle = raw
+                stamp = current
                 cachedVersion = dump.version
             }
             return try liveHandle()
@@ -280,25 +280,19 @@ public final class FonCollection {
             return FonCollection(
                 viewHandle: raw,
                 origin: .nestedInCollection(self),
-                recordGen: 0,
-                treeGen: 0,
                 cachedVersion: version
             )
         case .nestedInCollection(let root):
             return FonCollection(
                 viewHandle: raw,
                 origin: .nestedInCollection(root),
-                recordGen: 0,
-                treeGen: 0,
                 cachedVersion: root.version
             )
         case .record(let dump, let id), .nestedInDump(let dump, let id):
-            let current: FonDump.Stamp = dump.stamp(of: id)
             return FonCollection(
                 viewHandle: raw,
                 origin: .nestedInDump(dump, id),
-                recordGen: current.record,
-                treeGen: current.tree,
+                stamp: stamp,
                 cachedVersion: dump.version
             )
         }
@@ -406,15 +400,17 @@ public final class FonCollection {
         return raw
     }
 
-    private func checkRecordGen(_ dump: FonDump, _ id: UInt64) throws {
-        guard dump.isLive(id: id), dump.stamp(of: id).record == recordGen else {
+    private func checkRecordStamp(_ dump: FonDump, _ id: UInt64) throws -> FonDump.Stamp {
+        guard let current: FonDump.Stamp = dump.stamp(of: id),
+              current.record == stamp.record,
+              current.nativeRecord == stamp.nativeRecord else {
             throw FonError.staleView("record \(id) was removed or replaced after this view was obtained")
         }
+        return current
     }
 
     private func checkTreeGen(_ dump: FonDump, _ id: UInt64) throws {
-        let current: FonDump.Stamp = dump.stamp(of: id)
-        guard dump.isLive(id: id), current.record == recordGen, current.tree == treeGen else {
+        guard dump.stamp(of: id) == stamp else {
             throw FonError.staleView("the record changed after this view was obtained; read the value again from the record")
         }
     }
@@ -426,21 +422,16 @@ public final class FonCollection {
         switch origin {
         case .owned:
             version &+= 1
-        case .record(let dump, let id):
+        case .record(let dump, let id), .nestedInDump(let dump, let id):
             _ = fon_dump_touch(dump.handle, id)
             dump.noteTreeChanged(id: id)
             dump.version &+= 1
-            if let raw = fon_dump_get(dump.handle, id) {
+            if case .record = origin, let raw: UnsafeMutableRawPointer = fon_dump_get(dump.handle, id) {
                 handle = raw
             }
-            cachedVersion = dump.version
-        case .nestedInDump(let dump, let id):
-            _ = fon_dump_touch(dump.handle, id)
-            dump.noteTreeChanged(id: id)
-            dump.version &+= 1
-            let current: FonDump.Stamp = dump.stamp(of: id)
-            recordGen = current.record
-            treeGen = current.tree
+            if let current: FonDump.Stamp = dump.stamp(of: id) {
+                stamp = current
+            }
             cachedVersion = dump.version
         case .nestedInCollection(let root):
             root.version &+= 1

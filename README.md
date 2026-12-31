@@ -13,6 +13,7 @@ A fast, human-readable, line-oriented serialization format — a compact alterna
 - **Parallel dump serialization and deserialization**, controlled by `maxThreads`.
 - **Editable records and dumps** — add, set, replace and remove fields and records.
 - **Safe views** — records and nested values read from a dump keep their owner alive, and stale data is reported as an error instead of being read.
+- **Queries and indexed reads** — select or edit records in a dump, or open a read-only source and load selected records on demand.
 
 ## Format
 
@@ -209,6 +210,78 @@ let removed = try dump.removeMany(ids: [2, 7]) // 1; absent ids are ignored
 
 Ids are stable while the dump is in memory. Serializing the dump writes the records in ascending id order, one per line, so ids are renumbered from 0 when the text is loaded again.
 
+### Querying and editing a dump
+
+```swift
+import FON
+
+
+let source: String = "canvasId=i:37,x=i:20\ncanvasId=i:1,x=i:10\ncanvasId=i:40,x=i:30\n"
+let dump: FonDump = try FonDump.deserialize(from: source)
+let query: FonSelect = try FonSelect(
+    "SELECT x WHERE canvasId IN (37, 40) AND x BETWEEN 20 AND 50 ORDER BY x DESC LIMIT 10"
+)
+let rows: [FonDump.Element] = try dump.select(query)
+let ids: [UInt64] = try dump.selectIds(query)  // [2, 0]
+if let first: FonDump.Element = rows.first {
+    print(try first.collection.getInt(key: "x"))  // 30
+}
+let updated: Int = try dump.execute("UPDATE SET x = x + 5 WHERE canvasId = 37")
+let deleted: Int = try dump.execute("DELETE WHERE canvasId = 1")
+```
+
+`select` and `selectIds` accept either a query string or a reusable `FonSelect`.
+Call `query.matches(record)` to check only its `WHERE` clause on an owned collection
+or a live view. `select` gives each matching row an owned projection and its original
+64-bit ID. Missing projected fields are omitted. A path like `meta.x` becomes a
+literal key named `meta.x` in the projection. `SELECT *` preserves the original
+structure. `selectIds` skips copying field values.
+
+Matches appear in ascending ID order unless `ORDER BY` is present. `LIMIT` applies
+after ordering. Comparisons support `IN`, inclusive `BETWEEN`, `EXISTS(path)`,
+`AND` and `OR`. Field names are case-sensitive. Keywords ignore case.
+
+`execute` accepts `UPDATE` and `DELETE` with a required `WHERE` clause and returns
+the matched count. Each update preserves the field type. A missing target, invalid
+operand, overflow or division by zero aborts the whole edit. An update keeps record
+views valid and makes nested views of affected records stale. A delete makes views
+of affected records stale. Save later with `serialize(toFile:)`.
+
+### Reading a large file with an index
+
+```swift
+import FON
+
+
+let drawing: FonIndexedFile = try FonIndexedFile(path: "drawing.fon", fields: ["canvasId"])
+let first: FonCollection? = try drawing.get(at: 0)
+let range: Range<UInt64>? = try drawing.byteRange(at: 0)
+let ids: [UInt64]? = try drawing.lookup(field: "canvasId", value: .int(37))
+let shapes: [FonDump.Element] = try drawing.select("SELECT x WHERE canvasId = 37")
+try drawing.createIndex(field: "layer")
+try drawing.detach()
+try drawing.rebind(path: "drawing.fon")
+```
+
+Open a path read-only or pass `bytes: [UInt8]` to copy an in-memory source. Opening
+scans the source once and keeps record offsets and optional top-level scalar indexes
+in memory. It creates no sidecar files. `get(at:)` parses one owned record and returns
+`nil` for an absent ID. `byteRange(at:)` returns a half-open byte range. A lookup
+returns IDs in file order, `[]` for an indexed value with no matches and `nil` when
+there is no usable index for the probe.
+
+An indexed equality or `IN` condition narrows the candidate records. Queries read
+whole candidate lines and parse the required values. Request `SELECT *` or use
+`get(at:)` to validate an entire record. `createIndex(field:)` and
+`execute("CREATE INDEX ON layer")` add an in-memory index with another scan. Pass
+known fields at open time to build them together.
+
+Keep the file unchanged while it is open. `detach()` releases the source and keeps
+the count, ranges and field lookups available. Rebind by path or bytes only when
+the source is identical, including line endings. Rebinding checks the length alone.
+Reopen to rebuild the index after a change. The application decides when to open,
+load records, create indexes, detach and rebind.
+
 ### Binary data and parse options
 
 Raw bytes are stored as `[UInt8]` and written in the `r` form:
@@ -222,13 +295,13 @@ let bytes = try blob.getRaw(key: "data")  // [0, 1, 255]
 // data=r:"00i911"
 ```
 
-`serialize(maxThreads:)` and `deserialize(from:maxThreads:)` on a dump take the number of worker threads for that call: `0` uses all cores, and a positive value caps the worker threads.
+Dump serialization, deserialization and query calls take an optional `maxThreads` worker budget. Indexed SELECT takes the same argument. `0` uses all cores and a positive value caps the worker threads.
 
 `setRawUnpack(_:)` turns decoding of raw blobs during parsing on or off; it is off by default. `setMaxDepth(_:)` sets the maximum nesting depth, which is 64 by default, at least 1 and at most 128. Both settings are process-wide.
 
 ## Memory and lifetime
 
-**Owned collections and dumps** own their native memory. A collection made with `FonCollection()`, returned by `clone()`, or produced by `deserialize` is owned, and so is every `FonDump`. The memory is released when the Swift object is deallocated. There is no explicit close.
+**Owned collections and dumps** own their native memory. This includes collections created by `FonCollection()`, `clone()`, `deserialize`, `select` and indexed `get(at:)`. Deallocation releases native handles, including those of parsed queries and indexed sources. Indexed sources can also be detached explicitly.
 
 **Views** are collections read from a dump (`dump.get(at:)`, iteration over the dump) or from another collection (`getCollection(key:)`, `getCollectionArray(key:)`). A view never owns native memory. It keeps the dump or collection it was read from alive, so that owner is not freed while the view is in use.
 
@@ -314,10 +387,31 @@ Each field kind has an `add`, `set` and `get` method. `add` and `set` take `key:
 | `replace(id:collection:) throws` | Replaces an existing record. Throws `notFound` when `id` is absent. |
 | `remove(id:) throws -> Bool` | Removes a record; `false` when absent. |
 | `removeMany(ids:) throws -> Int` | Removes the records that exist and returns how many were removed. |
+| `select(_:maxThreads:) throws -> [Element]` | Runs a string or parsed SELECT and returns owned projections in query order. |
+| `selectIds(_:maxThreads:) throws -> [UInt64]` | Runs a string or parsed SELECT and returns ordered original IDs. |
+| `execute(_:maxThreads:) throws -> Int` | Applies an UPDATE or DELETE and returns the matched count. |
 | `serialize(maxThreads:) throws -> String` | Serializes the dump, one record per line. |
 | `serialize(toFile:maxThreads:) throws` | Writes the dump to a `.fon` file. |
 | `FonDump.deserialize(from:maxThreads:) throws -> FonDump` | Parses FON text into a dump. |
 | `FonDump.deserialize(fromFile:maxThreads:) throws -> FonDump` | Reads a `.fon` file. Throws `fileNotFound` when the file does not exist. |
+
+### FonSelect and FonIndexedFile
+
+| Member | Description |
+|--------|-------------|
+| `FonSelect.init(_:)` | Parses a reusable SELECT. |
+| `FonSelect.matches(_:) throws -> Bool` | Tests the WHERE clause against one collection. |
+| `FonIndexedFile.init(path:fields:)` | Opens a read-only file and builds requested in-memory indexes. |
+| `FonIndexedFile.init(bytes:fields:)` | Opens a copy of the supplied bytes and builds requested in-memory indexes. |
+| `count: Int` | Number of indexed records. |
+| `get(at:) throws -> FonCollection?` | Reads an owned record by ID. |
+| `byteRange(at:) throws -> Range<UInt64>?` | Returns a record's byte offsets, with an exclusive end. |
+| `lookup(field:value:) throws -> [UInt64]?` | Looks up a typed `FonScalar` value in an index. |
+| `select(_:maxThreads:) throws -> [FonDump.Element]` | Runs a string or parsed SELECT and returns owned projections. |
+| `createIndex(field:) throws` | Adds an in-memory index on one scalar field. |
+| `execute(_:) throws` | Executes a CREATE INDEX ON statement. |
+| `detach() throws` | Releases the source while retaining its indexes. |
+| `rebind(path:)` or `rebind(bytes:)` | Reattaches the indexes to an identical source. |
 
 ### Module-level functions and types
 
@@ -328,6 +422,7 @@ Each field kind has an `add`, `set` and `get` method. `add` and `set` take `key:
 | `setMaxDepth(_ depth: Int32)` | Sets the maximum nesting depth (64 by default, at least 1). |
 | `FonKind` | Struct with `type: FonType` and `isArray: Bool`, returned by `kind(key:)`. |
 | `FonType` | Enum of the field types: `byte`, `short`, `int`, `uint`, `long`, `ulong`, `float`, `double`, `bool`, `string`, `raw`, `object`. |
+| `FonScalar` | Typed probe for an indexed lookup with the cases `byte`, `short`, `int`, `uint`, `long`, `ulong`, `float`, `double`, `bool` and `string`. |
 | `FonError` | Error enum described in Memory and lifetime. |
 
 ## Build and test

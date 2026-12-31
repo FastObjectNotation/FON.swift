@@ -28,6 +28,26 @@ internal func throwOnFailure(_ code: Int32, _ error: NativeError) throws {
 }
 
 
+/// Reads a list of 64-bit IDs using the native size-query pattern.
+internal func readNativeIds(
+    _ call: (UnsafeMutablePointer<UInt64>?, Int64, inout Int64, inout NativeError) -> Int32
+) throws -> [UInt64] {
+    var count: Int64 = 0
+    var err: NativeError = NativeError()
+    let sizeCode: Int32 = call(nil, 0, &count, &err)
+    try throwOnFailure(sizeCode, err)
+    if count == 0 {
+        return []
+    }
+    var ids: [UInt64] = [UInt64](repeating: 0, count: Int(count))
+    let fillCode: Int32 = ids.withUnsafeMutableBufferPointer { buffer in
+        call(buffer.baseAddress, Int64(buffer.count), &count, &err)
+    }
+    try throwOnFailure(fillCode, err)
+    return ids
+}
+
+
 /// Reads the NUL-terminated message the native layer wrote into an error record.
 internal func nativeMessage(_ error: NativeError) -> String {
     return withUnsafeBytes(of: error.message) { raw in

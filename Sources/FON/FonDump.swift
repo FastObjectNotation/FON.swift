@@ -42,21 +42,21 @@ public final class FonDump: Sequence {
 
     // ==================== STATE ====================
 
-    /// Generations of one record as seen by views: `record` changes when the record is
-    /// added, replaced or removed, `tree` changes on every field change inside it.
-    internal struct Stamp {
-        internal var record: UInt64
-        internal var tree: UInt64
+    /// Generations of one record as seen by views. Native query edits affect the native
+    /// generations, while direct Swift edits also issue unique 64-bit stamps.
+    internal struct Stamp: Equatable {
+        internal var record: UInt64 = 0
+        internal var tree: UInt64 = 0
+        internal var nativeRecord: UInt32 = 0
+        internal var nativeTree: UInt32 = 0
     }
 
     /// Native dump handle, owned by this object.
     internal let handle: UnsafeMutableRawPointer
     /// Incremented by every mutation of the dump, including mutations of its records.
     internal var version: UInt64 = 0
-    /// Record stamps kept on the Swift side. The native generation counters are 32-bit and
-    /// wrap, which could let a stale view look current; these 64-bit values never repeat.
-    /// Records without an entry have stamp `Stamp(record: 0, tree: 0)`.
-    internal var stamps: [UInt64: Stamp] = [:]
+    /// Swift-side stamps for records changed by direct mutation calls.
+    private var stamps: [UInt64: Stamp] = [:]
     /// Source of unique stamp values; starts at 0 so that the first value handed out is 1.
     private var stampSequence: UInt64 = 0
 
@@ -93,21 +93,11 @@ public final class FonDump: Sequence {
         return fon_dump_get(handle, id) != nil
     }
 
-    /// All record ids in ascending order. One native enumeration call.
+    /// All record ids in ascending order.
     public func ids() throws -> [UInt64] {
-        var idCount: Int64 = 0
-        var err: NativeError = NativeError()
-        let sizeCode: Int32 = fon_dump_ids(handle, nil, 0, &idCount, &err)
-        try throwOnFailure(sizeCode, err)
-        if idCount == 0 {
-            return []
+        return try readNativeIds { buffer, capacity, actual, err in
+            fon_dump_ids(handle, buffer, capacity, &actual, &err)
         }
-        var buffer: [UInt64] = [UInt64](repeating: 0, count: Int(idCount))
-        let fillCode: Int32 = buffer.withUnsafeMutableBufferPointer { idBuffer in
-            fon_dump_ids(handle, idBuffer.baseAddress, Int64(idBuffer.count), &idCount, &err)
-        }
-        try throwOnFailure(fillCode, err)
-        return buffer
     }
 
     /// Returns a view of the record with `id`, or `nil` when it does not exist.
@@ -173,6 +163,59 @@ public final class FonDump: Sequence {
     }
 
 
+    // ==================== PUBLIC: QUERIES ====================
+
+    /// Runs a SELECT and returns owned projections with their original IDs in query order.
+    public func select(_ sql: String, maxThreads: Int32 = 0) throws -> [Element] {
+        return try select(FonSelect(sql), maxThreads: maxThreads)
+    }
+
+
+    /// Runs a previously parsed SELECT. 0 uses all worker threads.
+    public func select(_ query: FonSelect, maxThreads: Int32 = 0) throws -> [Element] {
+        return try withNativeRows({ err in
+            fon_dump_select(handle, query.handle, maxThreads, 0, &err)
+        }, read: takeRows)
+    }
+
+
+    /// Returns the IDs matched by a SELECT in query order without copying field values.
+    public func selectIds(_ sql: String, maxThreads: Int32 = 0) throws -> [UInt64] {
+        return try selectIds(FonSelect(sql), maxThreads: maxThreads)
+    }
+
+
+    /// Returns the ordered IDs matched by a previously parsed SELECT.
+    public func selectIds(_ query: FonSelect, maxThreads: Int32 = 0) throws -> [UInt64] {
+        return try withNativeRows({ err in
+            fon_dump_select(handle, query.handle, maxThreads, 1, &err)
+        }, read: readRowIds)
+    }
+
+
+    /// Executes an UPDATE or DELETE atomically in memory and returns the matched count.
+    @discardableResult
+    public func execute(_ sql: String, maxThreads: Int32 = 0) throws -> Int {
+        var affected: Int64 = 0
+        var err: NativeError = NativeError()
+        let code: Int32 = withNativeString(sql) { pointer, length in
+            fon_dump_execute(handle, pointer, length, maxThreads, &affected, &err)
+        }
+        version &+= 1
+        try throwOnFailure(code, err)
+        let liveCount: Int = count
+        // Reclaim stamps from deleted records without a scan on each small edit.
+        if liveCount == 0 {
+            stamps.removeAll()
+        } else if liveCount < stamps.count / 2 {
+            stamps = stamps.filter { entry in
+                contains(id: entry.key)
+            }
+        }
+        return Int(affected)
+    }
+
+
     // ==================== PUBLIC: SERIALIZATION ====================
 
     /// Serializes the whole dump to a FON string, one record per line.
@@ -224,32 +267,22 @@ public final class FonDump: Sequence {
 
     // ==================== INTERNAL ====================
 
-    /// `true` when a live record with `id` exists.
-    internal func isLive(id: UInt64) -> Bool {
-        var recordGen: UInt32 = 0
-        var treeGen: UInt32 = 0
-        return fon_dump_gens(handle, id, &recordGen, &treeGen) == 1
-    }
-
-    /// Current stamp of the record with `id`.
-    internal func stamp(of id: UInt64) -> Stamp {
-        return stamps[id] ?? Stamp(record: 0, tree: 0)
+    /// Current Swift and native generations of a live record.
+    internal func stamp(of id: UInt64) -> Stamp? {
+        var stamp: Stamp = stamps[id] ?? Stamp()
+        let live: Int32 = fon_dump_gens(handle, id, &stamp.nativeRecord, &stamp.nativeTree)
+        return live == 1 ? stamp : nil
     }
 
     /// Returns a record view for `id`, capturing its generations so later changes are detected.
     internal func recordView(id: UInt64) -> FonCollection? {
-        guard isLive(id: id) else {
+        guard let current: Stamp = stamp(of: id), let raw: UnsafeMutableRawPointer = fon_dump_get(handle, id) else {
             return nil
         }
-        guard let raw = fon_dump_get(handle, id) else {
-            return nil
-        }
-        let current: Stamp = stamp(of: id)
         return FonCollection(
             viewHandle: raw,
             origin: .record(self, id),
-            recordGen: current.record,
-            treeGen: current.tree,
+            stamp: current,
             cachedVersion: version
         )
     }
@@ -268,7 +301,8 @@ public final class FonDump: Sequence {
 
     /// Records that a field inside the record with `id` changed: views of its tree go stale.
     internal func noteTreeChanged(id: UInt64) {
-        stamps[id, default: Stamp(record: 0, tree: 0)].tree = nextStamp()
+        let value: UInt64 = nextStamp()
+        stamps[id, default: Stamp()].tree = value
     }
 
     /// Stores `collection` under `id` with the given put mode. Ownership transfers on success.
