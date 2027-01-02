@@ -68,6 +68,50 @@ known fields at open time to build them together.
 
 Keep the file unchanged while it is open. `detach()` releases the source and keeps
 the count, ranges and field lookups available. Rebind by path or bytes only when
-the source is identical, including line endings. Rebinding checks the length alone.
+the source is identical, including line endings. Rebinding verifies the length and checksum.
 Reopen to rebuild the index after a change. The application decides when to open,
 load records, create indexes, detach and rebind.
+
+## Deferred fields
+
+Use `FonLazyFile` to open a document while leaving selected values on disk.
+Opening scans all bytes once and keeps an in-memory directory of top-level
+fields. A byte-array source is copied in full. Use a file path for bounded
+input buffering. No index or cache files are created.
+
+```swift
+let file: FonLazyFile = try FonLazyFile(path: "records.fon", fields: ["history"], aboveBytes: 1_048_576)
+let first: FonCollection = try file.get(at: 0)
+let loaded: Int = try file.preload(maxBytes: 65_536)
+let payload: FonCollection = try file.load(at: 0, field: "payload")
+try file.unload(at: 0, field: "payload")
+let changes: FonCollection = try FonCollection.deserialize(from: "score=i:42")
+try file.update(at: 0, changes: changes)
+try file.saveNew(path: "updated.fon")
+```
+
+Confine a file to one actor or serial queue, including background calls.
+
+The opening policy defers RAW by default. A matching type letter, a named
+field or a size above the limit defers that field. Use an empty type string
+to select by name or size alone. Arrays and nested objects load as a unit.
+Sizes count encoded bytes, including quotes and brackets.
+
+Preloading selects remaining fields by type or name, then applies the
+inclusive size limit to each value. Omit both filters to select all types.
+Call it again without a size limit to finish loading. Earlier successful
+batches remain available if a later batch fails.
+
+Use `fields` to inspect original offsets, sizes, types and current load
+and edit flags. `get` returns a snapshot of loaded fields. Loading one field
+returns a separate one-field snapshot. `update` replaces existing top-level
+fields. Edited fields cannot be unloaded.
+
+Keep the source unchanged. Range reads check file metadata and the selected
+bytes. `verify` checks the full source checksum. A checksum detects changes
+since opening. It cannot validate a payload that was already malformed.
+Decoding errors may surface only on load. Reopen after a checkout or merge.
+
+Use `saveNew` to stream the complete document to a new path. Unchanged bytes
+are copied directly, including deferred values. Existing paths are refused.
+Serializing the full document into memory allocates the complete output.

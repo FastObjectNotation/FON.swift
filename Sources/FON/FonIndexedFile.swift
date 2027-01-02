@@ -115,7 +115,7 @@ public final class FonIndexedFile {
     }
 
 
-    /// Copies identical bytes into a detached source. Only the total length is checked.
+    /// Reattaches a copy after verifying its length and checksum.
     public func rebind(bytes: [UInt8]) throws {
         try rebind(source: bytes, isPath: false)
     }

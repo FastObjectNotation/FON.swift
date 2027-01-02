@@ -27,6 +27,18 @@ extension FonError {
             return "alreadyExists"
         case .staleView:
             return "staleView"
+        case .sourceUnavailable:
+            return "sourceUnavailable"
+        case .sourceModified:
+            return "sourceModified"
+        case .indexInvalidated:
+            return "indexInvalidated"
+        case .dataCorrupted:
+            return "dataCorrupted"
+        case .readFailed:
+            return "readFailed"
+        case .notLoaded:
+            return "notLoaded"
         case .bufferTooSmall:
             return "bufferTooSmall"
         }
