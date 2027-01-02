@@ -19,7 +19,7 @@ as Z85. Separate lines let Git merge edits to different records.
 Add the Swift package to your dependencies in `Package.swift`.
 
 ```swift
-.package(url: "https://github.com/FastObjectNotation/FON.swift", from: "0.6.0")
+.package(url: "https://github.com/FastObjectNotation/FON.swift", from: "0.7.0")
 ```
 
 Build and link the native Rust library once using the
@@ -40,6 +40,11 @@ print(try record.serialize())
 
 Use `FonDump` to load and edit a whole file. For selective reads,
 `FonIndexedFile` builds an index in memory and leaves the file unchanged.
+
+Use `try FonLazyFile(path: path)` to leave RAW fields on disk after an initial scan.
+[Deferred fields](https://github.com/FastObjectNotation/FON.swift/blob/master/guide/queries.md#deferred-fields)
+can also be selected by name or size. Load them on demand and save edits
+without loading the remaining values into memory.
 
 ## Documentation
 

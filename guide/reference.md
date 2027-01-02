@@ -44,7 +44,7 @@ Every primitive and string type also has an array form (`xs=i:[1,2,3]`). `o` hol
 
 ```swift
 // In Package.swift
-.package(url: "https://github.com/FastObjectNotation/FON.swift", from: "0.6.0"),
+.package(url: "https://github.com/FastObjectNotation/FON.swift", from: "0.7.0"),
 ```
 
 SwiftPM does not build the native library `fon_native`. Build it once from a clone:
@@ -162,6 +162,34 @@ Each field kind has an `add`, `set` and `get` method. `add` and `set` take `key:
 | `FonType` | Enum of the field types: `byte`, `short`, `int`, `uint`, `long`, `ulong`, `float`, `double`, `bool`, `string`, `raw`, `object`. |
 | `FonScalar` | Typed probe for an indexed lookup with the cases `byte`, `short`, `int`, `uint`, `long`, `ulong`, `float`, `double`, `bool` and `string`. |
 | `FonError` | Error enum described in Memory and lifetime. |
+
+### FonLazyFile
+
+[Examples and load policies](queries.md#deferred-fields) cover staged loading
+and editing. Opening scans the entire source once. Only selected top-level
+values are deferred. Each array or nested object is a single value.
+
+| Operation | Behavior |
+| --- | --- |
+| `try FonLazyFile(path: path)` | Defers RAW by default. Select by type, name or encoded size. |
+| `get(at:)` | Returns an independent snapshot of loaded fields. |
+| `fields(at:)` | Reports original byte ranges and types, plus loaded and dirty flags. |
+| `load(at:field:)` | Reads one field on demand and returns a one-field snapshot. |
+| `unload(at:field:)` | Releases a clean value. Existing snapshots remain valid. |
+| `preload(maxBytes:)` | Loads matching deferred fields up to a per-value size limit and returns the count. |
+| `update(at:changes:)` | Replaces existing fields in memory. |
+| `verify()` | Checks all source bytes against the original checksum. |
+| `saveNew(path:)` | Streams the complete document to a new path, preserving untouched bytes. |
+| `serialize()` | Materializes the complete output in memory. |
+
+Set `types` to an empty string to select only by field name or size.
+`aboveBytes` defers values strictly above the threshold, including quotes or
+brackets in the byte count. The application chooses when to preload.
+Keep the source unchanged. Rebinding a detached record index now checks the
+length and checksum before reusing offsets.
+
+Keep each instance on a single actor or serial queue. Handle `FonError`
+cases including `sourceUnavailable`, `sourceModified` and `dataCorrupted`.
 
 ## Build and test
 
